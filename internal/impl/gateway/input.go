@@ -34,6 +34,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/utils/netutil"
 	"github.com/redpanda-data/common-go/authz"
 	"github.com/redpanda-data/connect/v4/internal/gateway"
+	"github.com/redpanda-data/connect/v4/internal/license"
 )
 
 const (
@@ -52,6 +53,7 @@ type hsiConfig struct {
 	Path      string
 	RateLimit string
 	Response  hsiResponseConfig
+	HMAC      *hmacConfig
 
 	// Set via environment variables
 	Address string
@@ -73,6 +75,13 @@ func hsiConfigFromParsed(pConf *service.ParsedConfig) (conf hsiConfig, err error
 	}
 	if conf.Response, err = hsiResponseConfigFromParsed(pConf.Namespace(hsiFieldResponse)); err != nil {
 		return
+	}
+	if pConf.Contains(hsiFieldAuth, hsiFieldAuthHMAC) {
+		var hc hmacConfig
+		if hc, err = hmacConfigFromParsed(pConf.Namespace(hsiFieldAuth, hsiFieldAuthHMAC)); err != nil {
+			return
+		}
+		conf.HMAC = &hc
 	}
 	return
 }
@@ -129,7 +138,9 @@ This component is fully managed and available in the following Redpanda Cloud de
 
 When you deploy a pipeline with a `+"`gateway`"+` input, Redpanda Cloud provisions a secure URL that you can use to send HTTP requests. You can post raw payloads, JSON messages, or stream events in real time.
 
-Authentication and access control use standard Redpanda Cloud API tokens. For more information, see link:https://docs.redpanda.com/api/doc/cloud-controlplane/authentication[Redpanda Cloud API authentication^].
+By default, each request must carry a Redpanda Cloud API token, which is used for authentication and access control. For more information, see link:https://docs.redpanda.com/api/doc/cloud-controlplane/authentication[Redpanda Cloud API authentication^].
+
+For senders that cannot obtain tokens and instead sign each request with a shared secret, such as most webhook providers, set `+"`auth.hmac`"+`. The input then verifies an HMAC signature of the raw request body, sent in a configurable header, against one or more shared secrets. Requests with a missing or invalid signature are rejected with a `+"`401`"+` response. Enabling `+"`auth.hmac`"+` disables Redpanda Cloud JWT authentication and the authorization policy for this input, so any sender that knows a configured secret can deliver messages.
 
 Network access depends on the cluster type:
 
@@ -183,7 +194,24 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 				Description("Customize messages returned using xref:guides:sync_responses.adoc[synchronous responses].").
 				ShortDescription("Customize messages returned using synchronous responses.").
 				Advanced(),
+			hmacFieldSpec(),
 			netutil.ListenerConfigSpec().Version("4.72.0"),
+		).
+		Example(
+			"GitHub webhook with HMAC authentication",
+			"Accepts GitHub webhook deliveries by verifying the `X-Hub-Signature-256` header against a shared secret instead of a Redpanda Cloud token.",
+			`
+input:
+  gateway:
+    path: /github
+    auth:
+      hmac:
+        secrets: [ "${secrets.GITHUB_WEBHOOK_SECRET}" ]
+        header: X-Hub-Signature-256
+        algorithm: sha256
+        encoding: hex
+        prefix: "sha256="
+`,
 		)
 }
 
@@ -214,6 +242,7 @@ type Input struct {
 
 	rpJWTValidator *gateway.RPJWTMiddleware
 	authzPolicy    *gateway.FileWatchingAuthzResourcePolicy
+	hmacVerifier   *hmacVerifier
 
 	batches chan batchAndAck
 
@@ -238,30 +267,40 @@ func InputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (*Inpu
 		mgr:     mgr,
 		batches: make(chan batchAndAck),
 	}
-	if h.rpJWTValidator, err = gateway.NewRPJWTMiddleware(mgr); err != nil {
-		return nil, err
-	}
-	if authzConf, ok := gateway.ManagerAuthzConfig(mgr); ok {
-		errorCallback := func(err error) {
-			mgr.Logger().With("error", err).Error("Authorization policy error")
+	if conf.HMAC != nil {
+		if err := license.CheckRunningEnterprise(mgr); err != nil {
+			return nil, fmt.Errorf("gateway hmac auth requires a valid license: %w", err)
 		}
-		if authzConf.PolicyEndpoint != "" {
-			h.authzPolicy, err = gateway.NewEndpointWatchingAuthzResourcePolicy(
-				authzConf.ResourceName,
-				authzConf.PolicyEndpoint,
-				[]authz.PermissionName{gatewayPermission},
-				errorCallback,
-			)
-		} else if authzConf.PolicyFile != "" {
-			h.authzPolicy, err = gateway.NewFileWatchingAuthzResourcePolicy(
-				authzConf.ResourceName,
-				authzConf.PolicyFile,
-				[]authz.PermissionName{gatewayPermission},
-				errorCallback,
-			)
+		if h.hmacVerifier, err = newHMACVerifier(*conf.HMAC, h.log); err != nil {
+			return nil, err
 		}
-		if err != nil {
-			return nil, fmt.Errorf("initialize authorization policy: %w", err)
+		h.log.Warn("HMAC signature authentication is enabled for this gateway input, Redpanda Cloud JWT authentication and the authorization policy are disabled")
+	} else {
+		if h.rpJWTValidator, err = gateway.NewRPJWTMiddleware(mgr); err != nil {
+			return nil, err
+		}
+		if authzConf, ok := gateway.ManagerAuthzConfig(mgr); ok {
+			errorCallback := func(err error) {
+				mgr.Logger().With("error", err).Error("Authorization policy error")
+			}
+			if authzConf.PolicyEndpoint != "" {
+				h.authzPolicy, err = gateway.NewEndpointWatchingAuthzResourcePolicy(
+					authzConf.ResourceName,
+					authzConf.PolicyEndpoint,
+					[]authz.PermissionName{gatewayPermission},
+					errorCallback,
+				)
+			} else if authzConf.PolicyFile != "" {
+				h.authzPolicy, err = gateway.NewFileWatchingAuthzResourcePolicy(
+					authzConf.ResourceName,
+					authzConf.PolicyFile,
+					[]authz.PermissionName{gatewayPermission},
+					errorCallback,
+				)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("initialize authorization policy: %w", err)
+			}
 		}
 	}
 
@@ -283,6 +322,11 @@ func InputFromParsed(pConf *service.ParsedConfig, mgr *service.Resources) (*Inpu
 func (ri *Input) createHandler() (h http.Handler) {
 	h = http.HandlerFunc(ri.deliverHandler)
 	h = gzipHandler(h)
+	if ri.hmacVerifier != nil {
+		h = ri.hmacVerifier.Wrap(h)
+		h = ri.conf.CORS.WrapHandler(h)
+		return
+	}
 	if ri.authzPolicy != nil {
 		h = gateway.AuthzMiddleware(ri.authzPolicy, gatewayPermission, h)
 	}

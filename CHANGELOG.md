@@ -3,6 +3,12 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- gateway: Added opt-in HMAC signature authentication via the `auth.hmac` field, allowing webhook senders that sign requests with a shared secret to deliver messages. Enabling it disables Redpanda Cloud JWT authentication and the authorization policy for the input.
+
 ## 4.123.0 - 2026-12-11
 
 ### Added
